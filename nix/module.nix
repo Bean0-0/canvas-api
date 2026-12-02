@@ -200,10 +200,12 @@ in
         message = "services.canvas-api.passkeyFile outside ${stateDir} needs sharedAuthGroup.";
       }
       {
-        assertion = cfg.mcp.tailscaleFunnel -> (mcpEnabled && config.services.tailscale.enable);
-        message = "services.canvas-api.mcp.tailscaleFunnel needs mcp.publicUrl and services.tailscale.enable.";
+        assertion = cfg.mcp.tailscaleFunnel -> mcpEnabled;
+        message = "services.canvas-api.mcp.tailscaleFunnel needs mcp.publicUrl.";
       }
     ];
+    warnings = lib.optional (cfg.mcp.tailscaleFunnel && !config.services.tailscale.enable)
+      "services.canvas-api.mcp.tailscaleFunnel is ignored because services.tailscale is disabled.";
     users.groups = { canvas-api = { }; } // lib.optionalAttrs shared { ${cfg.sharedAuthGroup} = { }; };
     systemd.tmpfiles.rules = lib.optional shared "d ${passkeyDir} 2770 root ${cfg.sharedAuthGroup} - -";
     users.users = {
@@ -234,7 +236,7 @@ in
       };
     };
 
-    systemd.services.canvas-api-funnel = lib.mkIf cfg.mcp.tailscaleFunnel {
+    systemd.services.canvas-api-funnel = lib.mkIf (cfg.mcp.tailscaleFunnel && config.services.tailscale.enable) {
       description = "Publish the canvas-api MCP endpoint with Tailscale Funnel";
       wantedBy = [ "multi-user.target" ];
       after = [ "tailscaled.service" "canvas-api.service" ];
