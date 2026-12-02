@@ -33,6 +33,11 @@ class Settings:
     login_timeout_seconds: int
     passkey_file: Path | None = None  # default: <state_dir>/passkeys.json
     passkey_shared: bool = False  # group-writable (0660), for a key shared with another service
+    # Public MCP endpoint: a second listener that serves only /mcp and its OAuth routes, meant to sit
+    # behind an HTTPS proxy such as Tailscale Funnel. public_url is the origin clients see.
+    public_url: str | None = None
+    public_host: str = "127.0.0.1"
+    public_port: int | None = None
 
     @property
     def profile_dir(self) -> Path:
@@ -41,6 +46,10 @@ class Settings:
     @property
     def passkey_path(self) -> Path:
         return self.passkey_file or self.state_dir / "passkeys.json"
+
+    @property
+    def oauth_path(self) -> Path:
+        return self.state_dir / "oauth.json"
 
     @property
     def base_host(self) -> str:
@@ -61,6 +70,9 @@ class Settings:
             login_timeout_seconds=int(os.environ.get("CANVAS_API_LOGIN_TIMEOUT_SECONDS", "300")),
             passkey_file=Path(os.environ["CANVAS_API_PASSKEY_FILE"]) if os.environ.get("CANVAS_API_PASSKEY_FILE") else None,
             passkey_shared=os.environ.get("CANVAS_API_PASSKEY_SHARED", "").lower() in ("1", "true", "yes"),
+            public_url=os.environ.get("CANVAS_API_PUBLIC_URL", "").rstrip("/") or None,
+            public_host=os.environ.get("CANVAS_API_PUBLIC_HOST", "127.0.0.1"),
+            public_port=int(os.environ["CANVAS_API_PUBLIC_PORT"]) if os.environ.get("CANVAS_API_PUBLIC_PORT") else None,
         )
 
     def load_credentials(self) -> Credentials | None:

@@ -91,6 +91,23 @@ let
     '';
   };
 
+  mcpEnabled = cfg.mcp.publicUrl != null;
+
+  # Publishes the MCP listener with Tailscale Funnel. Retries instead of failing, so a deploy made
+  # before the tailnet grants this node the funnel attribute doesn't fail activation.
+  funnel = pkgs.writeShellApplication {
+    name = "canvas-api-funnel";
+    runtimeInputs = [ config.services.tailscale.package pkgs.coreutils ];
+    text = ''
+      until timeout 120 tailscale funnel --bg --yes --https=443 http://127.0.0.1:${toString cfg.mcp.port}; do
+        echo "tailscale funnel failed; check that HTTPS and Funnel are enabled for this node. Retrying in 60s." >&2
+        sleep 60
+      done
+      echo "MCP endpoint published at ${toString cfg.mcp.publicUrl}/mcp"
+      exec sleep infinity
+    '';
+  };
+
   showKey = pkgs.writeShellApplication {
     name = "canvas-api-key";
     text = ''cat ${stateDir}/api-key'';
@@ -142,6 +159,28 @@ in
       example = "/var/lib/tamu-auth/passkeys.json";
       description = "Where the virtual security key's credentials live.";
     };
+    mcp = {
+      publicUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "https://myhost.example-tailnet.ts.net";
+        description = ''
+          Public HTTPS origin of the MCP endpoint, for remote MCP clients such as ChatGPT. When set,
+          the service also listens on 127.0.0.1:''${mcp.port} with only /mcp, OAuth and the consent
+          page, for Tailscale Funnel or another HTTPS proxy to publish at this origin.
+        '';
+      };
+      port = lib.mkOption { type = lib.types.port; default = 8789; };
+      tailscaleFunnel = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Publish the MCP listener on the internet with Tailscale Funnel, at https://<tailnet name>/
+          (publicUrl must be that origin). The tailnet must have HTTPS enabled and grant this node
+          the `funnel` attribute.
+        '';
+      };
+    };
     sharedAuthGroup = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -155,10 +194,16 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [{
-      assertion = shared || passkeyDir == stateDir;
-      message = "services.canvas-api.passkeyFile outside ${stateDir} needs sharedAuthGroup.";
-    }];
+    assertions = [
+      {
+        assertion = shared || passkeyDir == stateDir;
+        message = "services.canvas-api.passkeyFile outside ${stateDir} needs sharedAuthGroup.";
+      }
+      {
+        assertion = cfg.mcp.tailscaleFunnel -> (mcpEnabled && config.services.tailscale.enable);
+        message = "services.canvas-api.mcp.tailscaleFunnel needs mcp.publicUrl and services.tailscale.enable.";
+      }
+    ];
     users.groups = { canvas-api = { }; } // lib.optionalAttrs shared { ${cfg.sharedAuthGroup} = { }; };
     systemd.tmpfiles.rules = lib.optional shared "d ${passkeyDir} 2770 root ${cfg.sharedAuthGroup} - -";
     users.users = {
@@ -189,6 +234,19 @@ in
       };
     };
 
+    systemd.services.canvas-api-funnel = lib.mkIf cfg.mcp.tailscaleFunnel {
+      description = "Publish the canvas-api MCP endpoint with Tailscale Funnel";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "tailscaled.service" "canvas-api.service" ];
+      wants = [ "tailscaled.service" ];
+      serviceConfig = {
+        ExecStart = lib.getExe funnel;
+        ExecStop = "${config.services.tailscale.package}/bin/tailscale funnel --https=443 off";
+        Restart = "on-failure";
+        RestartSec = "30s";
+      };
+    };
+
     systemd.services.canvas-api = {
       description = "Canvas API (headless browser session for ${cfg.baseUrl})";
       wantedBy = [ "multi-user.target" ];
@@ -207,6 +265,10 @@ in
         CANVAS_API_PASSKEY_SHARED = if shared then "1" else "0";
         HOME = stateDir;
         XDG_CACHE_HOME = "${stateDir}/.cache";
+      } // lib.optionalAttrs mcpEnabled {
+        CANVAS_API_PUBLIC_URL = cfg.mcp.publicUrl;
+        CANVAS_API_PUBLIC_HOST = "127.0.0.1";
+        CANVAS_API_PUBLIC_PORT = toString cfg.mcp.port;
       };
       serviceConfig = {
         User = "canvas-api";

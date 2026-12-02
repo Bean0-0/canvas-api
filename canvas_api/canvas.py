@@ -110,6 +110,28 @@ class Canvas:
     async def active_course_ids(self) -> list[int]:
         return list((await self.course_names()).keys())
 
+    async def _across_courses(self, course_id: int | None, fetch) -> list[dict]:
+        """Run `fetch(course_id)` for one course or every active course, skipping inaccessible ones."""
+        names = await self.course_names()
+        ids = [course_id] if course_id else list(names)
+        results = await asyncio.gather(*(fetch(c) for c in ids), return_exceptions=True)
+        out = []
+        for cid, result in zip(ids, results):
+            if isinstance(result, CanvasError) and result.status in (401, 403, 404) \
+                    and not isinstance(result, SessionExpired):
+                continue
+            if isinstance(result, BaseException):
+                raise result
+            out += [{**item, "course": names.get(cid)} for item in result]
+        return sorted(out, key=lambda a: (a.get("due_at") is None, a.get("due_at") or ""))
+
+    async def all_assignments(self, course_id: int | None = None, bucket: str | None = None) -> list[dict]:
+        """Assignments (including quizzes) with your status, for one course or all active ones."""
+        return await self._across_courses(course_id, lambda c: self.assignments(c, bucket))
+
+    async def all_quizzes(self, course_id: int | None = None) -> list[dict]:
+        return await self._across_courses(course_id, self.quizzes)
+
     # ------------------------------------------------------------- assignments
 
     async def assignments(self, course_id: int, bucket: str | None = None) -> list[dict]:

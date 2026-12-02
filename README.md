@@ -205,6 +205,48 @@ curl -H "$H" -X POST "$CANVAS_API/api/graphql" -H 'content-type: application/jso
 - `GET /web/<path>` fetches any other Canvas URL with the session, such as an HTML page,
   `/web/files/123/download`, or `/web/courses/1/modules`. Redirects are followed.
 
+## MCP server (ChatGPT, Claude and other remote clients)
+
+The service also speaks the [Model Context Protocol](https://modelcontextprotocol.io) at `/mcp`
+(Streamable HTTP), with OAuth so ChatGPT's connectors can sign in. It runs on a separate
+listener, `127.0.0.1:8789`, which serves only `/mcp`, the OAuth endpoints and a consent page.
+The REST API and browser control are never on that port, so you can publish it on the
+internet while the rest stays on Tailscale.
+
+```nix
+services.canvas-api.mcp = {
+  publicUrl = "https://<vps>.<tailnet>.ts.net";  # this machine's Tailscale name
+  tailscaleFunnel = true;                          # publish 127.0.0.1:8789 at that URL, port 443
+};
+```
+
+Funnel needs HTTPS certificates enabled for the tailnet and the `funnel` node attribute in the
+tailnet policy file:
+
+```json
+"nodeAttrs": [{ "target": ["autogroup:member"], "attr": ["funnel"] }]
+```
+
+`systemctl status canvas-api-funnel` shows whether publishing worked. Until the policy allows
+it, the unit keeps retrying, and it prints a link to enable Funnel.
+
+**Connecting ChatGPT:** Settings → Apps & Connectors → Advanced → Developer mode, then create a
+connector with URL `https://<vps>.<tailnet>.ts.net/mcp` and authentication **OAuth**. ChatGPT
+registers itself and opens a page where you paste a key from `/var/lib/canvas-api/api-key` once.
+Other clients that can send a header can skip OAuth and use `Authorization: Bearer <api key>`.
+
+**Tools:** `get_todo`, `list_courses`, `get_grades`, `get_course_grades`, `list_announcements`,
+`list_assignments`, `get_assignment`, `list_modules`, `get_page`, `get_discussion`, `list_quizzes`,
+`get_quiz_review`, `list_files`, `read_file` (text from PDF, Word, PowerPoint, Excel and code files;
+images as images), `canvas_get` (any read-only REST GET) and `session_status`. The write tools are
+`submit_assignment`, `comment_on_submission` and `reply_to_discussion`. Like the HTTP endpoints, they
+only preview unless `confirm` is true, and ChatGPT asks before calling them. There's no browser control
+over MCP.
+
+**Revoking:** tokens last an hour and refresh for up to 90 days. Each one is tied to the API key
+that approved it, so removing that key from the key file cuts off every client it approved. To
+revoke all clients, delete `/var/lib/canvas-api/oauth.json`. Tokens are stored only as hashes.
+
 ## Browser control
 
 The service has one tab, which the login also uses.
@@ -240,8 +282,8 @@ CANVAS_API_STATE_DIR=./state python -m canvas_api   # serves on 127.0.0.1:8787
 Settings come from environment variables (see `canvas_api/config.py`): `CANVAS_BASE_URL`,
 `CANVAS_API_STATE_DIR`, `CANVAS_API_KEY_FILE`, `CANVAS_API_CREDENTIALS_FILE`,
 `CANVAS_API_HOST`, `CANVAS_API_PORT`, `CANVAS_API_KEEPALIVE_SECONDS`, `CANVAS_API_PASSKEY_FILE`,
-`CANVAS_API_PASSKEY_SHARED`, and
-`CANVAS_API_LOGIN_TIMEOUT_SECONDS`.
+`CANVAS_API_PASSKEY_SHARED`, `CANVAS_API_LOGIN_TIMEOUT_SECONDS`, and for MCP
+`CANVAS_API_PUBLIC_URL`, `CANVAS_API_PUBLIC_HOST` and `CANVAS_API_PUBLIC_PORT`.
 
 ## NixOS
 

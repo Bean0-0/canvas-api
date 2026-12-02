@@ -18,7 +18,9 @@ python3Packages.buildPythonApplication {
   };
 
   build-system = [ python3Packages.setuptools ];
-  dependencies = with python3Packages; [ fastapi uvicorn playwright pyotp beautifulsoup4 python-multipart ];
+  dependencies = with python3Packages; [
+    fastapi uvicorn playwright pyotp beautifulsoup4 python-multipart mcp pypdf
+  ];
   nativeCheckInputs = [ python3Packages.pytestCheckHook python3Packages.httpx ];
 
   makeWrapperArgs = [

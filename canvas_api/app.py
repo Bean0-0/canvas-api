@@ -18,6 +18,8 @@ from .browser import CanvasBrowser, strip_hijack_prefix
 from .canvas import Canvas, CanvasError, SessionExpired
 from .config import Credentials, Settings
 from .login import LoginManager
+from .mcp_server import create_mcp
+from .oauth import CanvasOAuthProvider, key_hash
 from .routes import create_router
 
 log = logging.getLogger(__name__)
@@ -81,6 +83,9 @@ class ApiKeys:
             self._mtime = mtime
         return self._keys
 
+    def hashes(self) -> set[str]:
+        return {key_hash(k) for k in self.keys()}
+
     def check(self, presented: str | None) -> bool:
         if not presented:
             return False
@@ -94,14 +99,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     canvas = Canvas(browser)
     api_keys = ApiKeys(settings)
 
+    async def can_login() -> bool:
+        return bool(settings.load_credentials()) or await browser.passkeys.has_any()
+
+    async def start_auto_login() -> dict:
+        """Kick off a background re-login if it can run unattended; return the login status."""
+        if await can_login():
+            login.start(automatic=True)
+        return login.status.to_dict()
+
+    async def session_status() -> dict:
+        user = await browser.current_user()
+        return {"logged_in": user is not None, "user": user, "login": login.status.to_dict()}
+
+    public_url = settings.public_url or f"http://localhost:{settings.public_port or settings.port}"
+    oauth = CanvasOAuthProvider(settings.oauth_path, lambda: public_url, api_keys.check, api_keys.hashes)
+    mcp = create_mcp(settings, canvas, oauth, public_url, session_status, start_auto_login)
+    public_app = mcp.streamable_http_app()
+
     async def keepalive() -> None:
         """Touch Canvas periodically so the session stays warm; re-login silently when possible."""
         while True:
             try:
-                if not login.running and await browser.current_user() is None:
-                    if settings.load_credentials() or await browser.passkeys.has_any():
-                        log.info("session missing; starting automatic login")
-                        login.start(automatic=True)
+                if not login.running and await browser.current_user() is None and await can_login():
+                    log.info("session missing; starting automatic login")
+                    login.start(automatic=True)
             except Exception:
                 log.exception("keepalive check failed")
             await asyncio.sleep(settings.keepalive_seconds)
@@ -111,7 +133,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await browser.start()
         task = asyncio.create_task(keepalive())
         try:
-            yield
+            async with mcp.session_manager.run():
+                yield
         finally:
             task.cancel()
             await browser.stop()
@@ -140,11 +163,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(SessionExpired)
     async def _expired(_: Request, exc: SessionExpired):
-        if settings.load_credentials() or await browser.passkeys.has_any():
-            login.start(automatic=True)
         return JSONResponse({"error": "canvas_session_expired",
                              "detail": "The Canvas session is not logged in. POST /session/login to sign in.",
-                             "login": login.status.to_dict()}, status_code=401)
+                             "login": await start_auto_login()}, status_code=401)
 
     @app.exception_handler(CanvasError)
     async def _canvas_error(_: Request, exc: CanvasError):
@@ -167,8 +188,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/session", tags=["session"], dependencies=auth)
     async def session():
-        user = await browser.current_user()
-        return {"logged_in": user is not None, "user": user, "login": login.status.to_dict()}
+        return await session_status()
 
     @app.post("/session/login", tags=["session"], dependencies=auth)
     async def start_login(body: LoginRequest | None = None):
@@ -228,12 +248,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         result = await browser.fetch(request.method, f"/api/{path}", params=params, body=body, headers=headers)
 
         if session_expired(result.status, result.body):
-            if settings.load_credentials() or await browser.passkeys.has_any():
-                login.start(automatic=True)
             return JSONResponse(
                 {"error": "canvas_session_expired",
                  "detail": "The Canvas session is not logged in. POST /session/login to sign in.",
-                 "login": login.status.to_dict()},
+                 "login": await start_auto_login()},
                 status_code=401,
             )
 
@@ -358,6 +376,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"cleared": True}
 
     app.include_router(create_router(canvas), dependencies=auth)
+    # Served on the separate public listener only (see __main__ and mcp_server).
+    app.state.public_app = public_app
+    return app
+
+
+def route_by_port(main: Any, public: Any, public_port: int):
+    """One ASGI app for two sockets: requests that arrive on `public_port` go to `public`,
+    everything else (and the lifespan) to `main`."""
+
+    async def app(scope, receive, send):
+        server = scope.get("server")
+        if scope["type"] in ("http", "websocket") and server and server[1] == public_port:
+            await public(scope, receive, send)
+        else:
+            await main(scope, receive, send)
+
     return app
 
 

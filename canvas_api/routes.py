@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .canvas import Canvas, CanvasError
+from .canvas import Canvas
 
 SUBMIT_TYPES = ("online_text_entry", "online_url", "online_upload")
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
@@ -83,17 +83,7 @@ def create_router(canvas: Canvas) -> APIRouter:
         bucket: Literal["past", "overdue", "undated", "ungraded", "unsubmitted", "upcoming", "future"] | None = None,
     ):
         """Assignments (including quizzes) with your submission status, across courses."""
-        names = await canvas.course_names()
-        ids = [course_id] if course_id else list(names)
-        results = await asyncio.gather(*(canvas.assignments(c, bucket) for c in ids), return_exceptions=True)
-        out = []
-        for cid, result in zip(ids, results):
-            if isinstance(result, CanvasError) and result.status in (401, 403, 404):
-                continue
-            if isinstance(result, BaseException):
-                raise result
-            out += [{**a, "course": names.get(cid)} for a in result]
-        return sorted(out, key=lambda a: (a["due_at"] is None, a["due_at"] or ""))
+        return await canvas.all_assignments(course_id, bucket)
 
     # -------------------------------------------------------------- courses
 
@@ -113,13 +103,7 @@ def create_router(canvas: Canvas) -> APIRouter:
     @router.post("/courses/{course_id}/discussions/{topic_id}/reply", tags=["submit"])
     async def discussion_reply(course_id: int, topic_id: int, body: ReplyRequest):
         """Post a reply to a discussion. Previews unless `confirm` is true."""
-        topic = await canvas.discussion(course_id, topic_id)
-        if not body.confirm:
-            return {"posted": False, "discussion": topic["title"], "message": body.message,
-                    "hint": "Re-send with confirm=true to post"}
-        entry = await canvas.request("POST", f"/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries",
-                                     body={"message": body.message})
-        return {"posted": True, "entry_id": entry.get("id"), "created_at": entry.get("created_at")}
+        return await reply_to_discussion(canvas, course_id, topic_id, body)
 
     @router.get("/files/{file_id}", tags=["content"])
     async def file_info(file_id: int):
@@ -193,17 +177,7 @@ def create_router(canvas: Canvas) -> APIRouter:
     @router.get("/quizzes", tags=["quizzes"])
     async def all_quizzes(course_id: int | None = None):
         """Quizzes with scores and attempts. `review` links to the parsed results page (Classic Quizzes)."""
-        names = await canvas.course_names()
-        ids = [course_id] if course_id else list(names)
-        results = await asyncio.gather(*(canvas.quizzes(c) for c in ids), return_exceptions=True)
-        out = []
-        for cid, result in zip(ids, results):
-            if isinstance(result, CanvasError) and result.status in (401, 403, 404):
-                continue
-            if isinstance(result, BaseException):
-                raise result
-            out += [{**q, "course": names.get(cid)} for q in result]
-        return sorted(out, key=lambda q: (q.get("due_at") is None, q.get("due_at") or ""))
+        return await canvas.all_quizzes(course_id)
 
     @router.get("/courses/{course_id}/quizzes/{quiz_id}/review", tags=["quizzes"])
     async def quiz_review(course_id: int, quiz_id: int,
@@ -221,79 +195,111 @@ def create_router(canvas: Canvas) -> APIRouter:
         `confirm` and one or more `files`.
         """
         req, files = await _read_submit_request(request)
-        a = await canvas.get(f"/api/v1/courses/{course_id}/assignments/{assignment_id}",
-                             [("include[]", "submission")])
-        kind = req.type or ("online_upload" if files else "online_url" if req.url else
-                            "online_text_entry" if req.body else None)
-        if kind is None:
-            raise HTTPException(422, "Provide body, url, or files")
-        allowed = a.get("submission_types") or []
-        problems, warnings = [], []
-        if kind not in allowed:
-            problems.append(f"This assignment accepts {allowed}, not {kind}")
-        if a.get("locked_for_user"):
-            problems.append(a.get("lock_explanation") or "The assignment is locked")
-        if kind == "online_upload" and not files:
-            problems.append("online_upload needs at least one file")
-        if kind == "online_url" and not req.url:
-            problems.append("online_url needs url")
-        if kind == "online_text_entry" and not req.body:
-            problems.append("online_text_entry needs body")
-        extensions = [e.lower().lstrip(".") for e in a.get("allowed_extensions") or []]
-        for name, data, _ in files:
-            ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-            if extensions and ext not in extensions:
-                problems.append(f"{name}: extension .{ext} not allowed ({extensions})")
-            if len(data) > MAX_UPLOAD_BYTES:
-                problems.append(f"{name}: larger than {MAX_UPLOAD_BYTES // 1024 // 1024} MB")
-        sub = a.get("submission") or {}
-        attempts_used = sub.get("attempt") or 0
-        allowed_attempts = a.get("allowed_attempts")
-        if allowed_attempts not in (None, -1) and attempts_used >= allowed_attempts:
-            problems.append(f"No attempts left ({attempts_used}/{allowed_attempts})")
-        if sub.get("submitted_at"):
-            warnings.append(f"This replaces your attempt {attempts_used} submitted {sub['submitted_at']}")
-        if a.get("due_at") and datetime.fromisoformat(a["due_at"].replace("Z", "+00:00")) < datetime.now(timezone.utc):
-            warnings.append(f"Past due ({a['due_at']}); it will be marked late")
-
-        preview = {
-            "assignment": a.get("name"),
-            "course_id": course_id,
-            "assignment_id": assignment_id,
-            "type": kind,
-            "due_at": a.get("due_at"),
-            "attempt": attempts_used + 1,
-            "body_preview": (req.body or "")[:300] or None,
-            "url": req.url,
-            "files": [{"name": n, "size": len(d), "content_type": t} for n, d, t in files],
-            "comment": req.comment,
-        }
-        if problems:
-            raise HTTPException(422, {"problems": problems, "warnings": warnings, "preview": preview})
-        if not req.confirm:
-            return {"submitted": False, "preview": preview, "warnings": warnings,
-                    "hint": "Nothing was submitted. Re-send the same request with confirm=true to submit."}
-
-        submission: dict[str, Any] = {"submission_type": kind}
-        if kind == "online_text_entry":
-            submission["body"] = req.body
-        elif kind == "online_url":
-            submission["url"] = req.url
-        else:
-            uploaded = [await canvas.upload_for_submission(course_id, assignment_id, n, d, t)
-                        for n, d, t in files]
-            submission["file_ids"] = [f["id"] for f in uploaded]
-        result = await canvas.submit(course_id, assignment_id, submission, req.comment)
-        return {"submitted": True, "warnings": warnings, "submission": result}
+        return await submit_assignment(canvas, course_id, assignment_id, req, files)
 
     @router.post("/courses/{course_id}/assignments/{assignment_id}/comment", tags=["submit"])
     async def comment(course_id: int, assignment_id: int, body: CommentRequest):
         """Add a comment to your submission (visible to the instructor). Previews unless `confirm`."""
-        if not body.confirm:
-            return {"posted": False, "text": body.text, "hint": "Re-send with confirm=true to post"}
-        return {"posted": True, "submission": await canvas.comment(course_id, assignment_id, body.text)}
+        return await comment_on_submission(canvas, course_id, assignment_id, body)
 
     return router
+
+
+async def submit_assignment(canvas: Canvas, course_id: int, assignment_id: int, req: SubmitRequest,
+                            files: list[tuple[str, bytes, str]]) -> dict:
+    """Check a submission against the assignment's rules; submit it only when `req.confirm` is true.
+    Raises HTTPException(422) with `problems` when it can't be submitted."""
+    a = await canvas.get(f"/api/v1/courses/{course_id}/assignments/{assignment_id}",
+                         [("include[]", "submission")])
+    kind = req.type or ("online_upload" if files else "online_url" if req.url else
+                        "online_text_entry" if req.body else None)
+    if kind is None:
+        raise HTTPException(422, "Provide body, url, or files")
+    allowed = a.get("submission_types") or []
+    problems, warnings = [], []
+    if kind not in allowed:
+        problems.append(f"This assignment accepts {allowed}, not {kind}")
+    if a.get("locked_for_user"):
+        problems.append(a.get("lock_explanation") or "The assignment is locked")
+    if kind == "online_upload" and not files:
+        problems.append("online_upload needs at least one file")
+    if kind == "online_url" and not req.url:
+        problems.append("online_url needs url")
+    if kind == "online_text_entry" and not req.body:
+        problems.append("online_text_entry needs body")
+    extensions = [e.lower().lstrip(".") for e in a.get("allowed_extensions") or []]
+    for name, data, _ in files:
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        if extensions and ext not in extensions:
+            problems.append(f"{name}: extension .{ext} not allowed ({extensions})")
+        if len(data) > MAX_UPLOAD_BYTES:
+            problems.append(f"{name}: larger than {MAX_UPLOAD_BYTES // 1024 // 1024} MB")
+    sub = a.get("submission") or {}
+    attempts_used = sub.get("attempt") or 0
+    allowed_attempts = a.get("allowed_attempts")
+    if allowed_attempts not in (None, -1) and attempts_used >= allowed_attempts:
+        problems.append(f"No attempts left ({attempts_used}/{allowed_attempts})")
+    if sub.get("submitted_at"):
+        warnings.append(f"This replaces your attempt {attempts_used} submitted {sub['submitted_at']}")
+    if a.get("due_at") and datetime.fromisoformat(a["due_at"].replace("Z", "+00:00")) < datetime.now(timezone.utc):
+        warnings.append(f"Past due ({a['due_at']}); it will be marked late")
+
+    preview = {
+        "assignment": a.get("name"),
+        "course_id": course_id,
+        "assignment_id": assignment_id,
+        "type": kind,
+        "due_at": a.get("due_at"),
+        "attempt": attempts_used + 1,
+        "body_preview": (req.body or "")[:300] or None,
+        "url": req.url,
+        "files": [{"name": n, "size": len(d), "content_type": t} for n, d, t in files],
+        "comment": req.comment,
+    }
+    if problems:
+        raise HTTPException(422, {"problems": problems, "warnings": warnings, "preview": preview})
+    if not req.confirm:
+        return {"submitted": False, "preview": preview, "warnings": warnings,
+                "hint": "Nothing was submitted. Re-send the same request with confirm=true to submit."}
+
+    submission: dict[str, Any] = {"submission_type": kind}
+    if kind == "online_text_entry":
+        submission["body"] = req.body
+    elif kind == "online_url":
+        submission["url"] = req.url
+    else:
+        uploaded = [await canvas.upload_for_submission(course_id, assignment_id, n, d, t)
+                    for n, d, t in files]
+        submission["file_ids"] = [f["id"] for f in uploaded]
+    result = await canvas.submit(course_id, assignment_id, submission, req.comment)
+    return {"submitted": True, "warnings": warnings, "submission": result}
+
+
+async def reply_to_discussion(canvas: Canvas, course_id: int, topic_id: int, body: ReplyRequest) -> dict:
+    topic = await canvas.discussion(course_id, topic_id)
+    if not body.confirm:
+        return {"posted": False, "discussion": topic["title"], "message": body.message,
+                "hint": "Re-send with confirm=true to post"}
+    entry = await canvas.request("POST", f"/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries",
+                                 body={"message": body.message})
+    return {"posted": True, "entry_id": entry.get("id"), "created_at": entry.get("created_at")}
+
+
+async def comment_on_submission(canvas: Canvas, course_id: int, assignment_id: int, body: CommentRequest) -> dict:
+    if not body.confirm:
+        return {"posted": False, "text": body.text, "hint": "Re-send with confirm=true to post"}
+    return {"posted": True, "submission": await canvas.comment(course_id, assignment_id, body.text)}
+
+
+def decode_files(files: list[FileIn]) -> list[tuple[str, bytes, str]]:
+    out = []
+    for f in files:
+        try:
+            data = base64.b64decode(f.content_base64, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(422, f"{f.name}: content_base64 is not valid base64") from None
+        out.append((f.name, data, f.content_type or _guess_type(f.name)))
+    return out
 
 
 async def _read_submit_request(request: Request) -> tuple[SubmitRequest, list[tuple[str, bytes, str]]]:
@@ -310,13 +316,7 @@ async def _read_submit_request(request: Request) -> tuple[SubmitRequest, list[tu
         fields["confirm"] = str(form.get("confirm", "false")).lower() in ("1", "true", "yes")
         return SubmitRequest(**fields), files
     req = SubmitRequest.model_validate(await request.json())
-    for f in req.files:
-        try:
-            data = base64.b64decode(f.content_base64, validate=True)
-        except (binascii.Error, ValueError):
-            raise HTTPException(422, f"{f.name}: content_base64 is not valid base64") from None
-        files.append((f.name, data, f.content_type or _guess_type(f.name)))
-    return req, files
+    return req, decode_files(req.files)
 
 
 async def _zip_response(canvas: Canvas, listing: dict, name: str, max_mb: int) -> StreamingResponse:
